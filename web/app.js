@@ -717,6 +717,23 @@ function startViewer() {
           session.id = msg.sessionID || session.id;
           return;
         }
+        if (msg?.type === 'input-owner') {
+          // Top-right label: who holds the cross-session input lock.
+          const label = $('inputOwnerLabel');
+          clearTimeout(label._expireTimer);
+          if (msg.bot > 0) {
+            label.textContent = 'Bot ' + msg.bot + ' typing';
+            label.classList.add('typing');
+            label._expireTimer = setTimeout(() => {
+              label.textContent = 'No bot typing';
+              label.classList.remove('typing');
+            }, msg.idleMs || 15000);
+          } else {
+            label.textContent = 'No bot typing';
+            label.classList.remove('typing');
+          }
+          return;
+        }
         if (msg?.type === 'host-update-state' && current === session) {
           receiveHostUpdate(msg.update);
           return;

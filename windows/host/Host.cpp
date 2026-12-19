@@ -252,6 +252,21 @@ void serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         for (const auto& s : targets) s->sendMessage(msg);
     });
+    // Input-owner label: broadcast who is typing ("Bot 1", "Bot 2", or
+    // nobody) to every viewer; the web viewer shows it top-right and
+    // expires it to "No bot typing" after the 15 s idle timeout.
+    Input::setOwnerChangedCallback([&](int bot) {
+        if (quitting) return;
+        const std::string msg = std::string(R"({"type":"input-owner","bot":)") +
+            std::to_string(bot) + R"(,"idleMs":15000})";
+        std::vector<std::shared_ptr<Session>> targets;
+        {
+            std::lock_guard lock(mutex);
+            targets.reserve(sessions.size());
+            for (const auto& [k, active] : sessions) targets.push_back(active.session);
+        }
+        for (const auto& s : targets) s->sendMessage(msg);
+    });
     auto registerCommonRoutes = [&](http::Server& srv, bool isDirect) {
         host_detail::registerCommonRoutes(srv, isDirect, test, physicalModes, web, local, available,
                                           mutex, net, rtc, transfer, updaterMgr, sessions, directCfg,

@@ -27,7 +27,10 @@ accessed over Tailscale, mainly around reaching a non-console (RDP) session:
   session to send a claiming input (key down, text, pointer down, wheel)
   owns input until it disconnects or idles 15 s; other sessions' input is
   dropped meanwhile. Passive input (moves, key/button up) never claims
-  ownership.
+  ownership. Viewers show a top-right label with the current driver
+  ("Bot 1 typing", "Bot 2 typing", or "No bot typing"); bot numbers are
+  assigned in connect order and broadcast by the host as
+  `{"type":"input-owner",...}` control messages.
 - A GitHub Actions workflow to build the Windows host with the WebSocket
   stream enabled (kept locally for now; not yet pushed to this fork).
 

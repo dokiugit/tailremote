@@ -1,6 +1,7 @@
 #include "Input.h"
 #include "DesktopSync.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include "Json.h"
@@ -96,25 +97,63 @@ constexpr DWORD upFlags[] = {MOUSEEVENTF_LEFTUP,MOUSEEVENTF_MIDDLEUP,MOUSEEVENTF
 constexpr auto kInputIdleTimeout = std::chrono::seconds(15);
 std::mutex gInputOwnerMutex;
 const void* gInputOwner = nullptr;
+int gInputOwnerBot = 0;
 std::chrono::steady_clock::time_point gInputOwnerSeen{};
+std::chrono::steady_clock::time_point gInputOwnerNotified{};
+std::function<void(int)> gOwnerChanged;
+std::atomic<int> gNextBotNumber{1};
 
-bool inputAllowed(const void* self, bool claiming) {
-    std::lock_guard lock(gInputOwnerMutex);
-    const auto now = std::chrono::steady_clock::now();
-    const bool expired = gInputOwner && now - gInputOwnerSeen > kInputIdleTimeout;
-    if (gInputOwner && gInputOwner != self && !expired) return false;
-    if (claiming) {
-        gInputOwner = self;
-        gInputOwnerSeen = now;
-    } else if (gInputOwner == self) {
-        gInputOwnerSeen = now;
+// Notify outside the owner mutex: the callback broadcasts to sessions.
+void notifyOwnerChanged(int bot) {
+    std::function<void(int)> callback;
+    {
+        std::lock_guard lock(gInputOwnerMutex);
+        callback = gOwnerChanged;
     }
+    if (callback) callback(bot);
+}
+
+bool inputAllowed(const void* self, int bot, bool claiming) {
+    int notify = -1;
+    {
+        std::lock_guard lock(gInputOwnerMutex);
+        const auto now = std::chrono::steady_clock::now();
+        const bool expired = gInputOwner && now - gInputOwnerSeen > kInputIdleTimeout;
+        if (gInputOwner && gInputOwner != self && !expired) return false;
+        if (claiming) {
+            // Broadcast on ownership change, and refresh at most every 5 s
+            // while the owner keeps typing so viewers can expire the label.
+            if (gInputOwner != self || now - gInputOwnerNotified > std::chrono::seconds(5)) {
+                notify = bot;
+                gInputOwnerNotified = now;
+            }
+            gInputOwner = self;
+            gInputOwnerBot = bot;
+            gInputOwnerSeen = now;
+        } else if (gInputOwner == self) {
+            gInputOwnerSeen = now;
+        }
+    }
+    if (notify >= 0) notifyOwnerChanged(notify);
     return true;
 }
 void inputOwnerRelease(const void* self) {
-    std::lock_guard lock(gInputOwnerMutex);
-    if (gInputOwner == self) gInputOwner = nullptr;
+    bool notify = false;
+    {
+        std::lock_guard lock(gInputOwnerMutex);
+        if (gInputOwner == self) {
+            gInputOwner = nullptr;
+            gInputOwnerBot = 0;
+            notify = true;
+        }
+    }
+    if (notify) notifyOwnerChanged(0);
 }
+}
+Input::Input(RECT bounds) : bounds_(bounds), botNumber_(gNextBotNumber.fetch_add(1)) {}
+void Input::setOwnerChangedCallback(std::function<void(int)> callback) {
+    std::lock_guard lock(gInputOwnerMutex);
+    gOwnerChanged = std::move(callback);
 }
 void Input::receive(std::string_view message) {
     if (message.size() > 8192) return;
@@ -128,7 +167,7 @@ void Input::receive(std::string_view message) {
     const bool claiming = type == "text" || type == "wheel" ||
         (type == "key" && action == "down") ||
         (type == "pointer" && action == "down");
-    if (!inputAllowed(this, claiming)) return;
+    if (!inputAllowed(this, botNumber_, claiming)) return;
     if (type == "key") {
         WORD vk = virtualKey(e.str("code"));
         if (!vk || vk >= 256) return;
