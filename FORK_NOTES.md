@@ -22,8 +22,8 @@ accessed over Tailscale, mainly around reaching a non-console (RDP) session:
   `Session.cpp`, `Desktop.cpp`, `RtcMedia.cpp`, `HostRoutes.cpp`,
   `HttpServer.cpp`) and viewer tweaks (`web/app.js`, `web/index.html`,
   `web/style.css`).
-- A GitHub Actions workflow (`.github/workflows/build-windows-ws.yml`) to
-  build the Windows host with the WebSocket stream enabled.
+- A GitHub Actions workflow to build the Windows host with the WebSocket
+  stream enabled (kept locally for now; not yet pushed to this fork).
 
 These changes are offered back upstream if useful; until then they live here
 so the exact build we run is reproducible from source, as AGPL-3.0 intends.
