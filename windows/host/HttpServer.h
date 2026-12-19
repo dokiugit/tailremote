@@ -82,6 +82,14 @@ public:
     void Delete(std::string path, Handler h) { routes.push_back({"DELETE", std::move(path), std::move(h), {}}); }
     void Post(std::string path, Handler h) { routes.push_back({"POST", std::move(path), std::move(h), {}}); }
     void Post(std::string path, StreamHandler h) { routes.push_back({"POST", std::move(path), {}, std::move(h)}); }
+    // WebSocket upgrade: handler takes ownership of the connection for the
+    // rest of its life. It runs synchronously inside serve(); when it
+    // returns, serve() returns and the socket is closed by the accept loop.
+    // `buffered` are bytes already read past the HTTP header block.
+    using UpgradeHandler = std::function<void(SOCKET, const Request&, std::vector<uint8_t>)>;
+    void set_upgrade_handler(std::string path, UpgradeHandler h) {
+        upgrades.push_back({std::move(path), std::move(h)});
+    }
     void set_pre_routing_handler(PreRoute h) { pre = std::move(h); }
     void set_exception_handler(ErrorHandler h) { error = std::move(h); }
     void mount(const std::filesystem::path& path) { root = std::filesystem::canonical(path); }
@@ -91,11 +99,13 @@ public:
     void stop();
 private:
     struct Route { std::string method, path; Handler handler; StreamHandler stream; };
+    struct UpgradeRoute { std::string path; UpgradeHandler handler; };
     int bind(const char*, int);
     void serve(SOCKET, std::string, int);
     bool staticFile(const std::string&, Response&) const;
     std::filesystem::path root;
     std::vector<Route> routes;
+    std::vector<UpgradeRoute> upgrades;
     PreRoute pre;
     ErrorHandler error;
     SOCKET listener = INVALID_SOCKET;

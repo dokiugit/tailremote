@@ -152,6 +152,17 @@ body.view-mode {
   pointer-events: none;
   display: block;
 }
+#wsCanvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  display: block;
+}
 #connection {
   position: absolute;
   z-index: 1;

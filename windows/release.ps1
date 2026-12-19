@@ -175,7 +175,9 @@ else:
         if bad is not None:
             raise RuntimeError(f"ZIP integrity check failed on {bad}")
 '@
-        & $pythonExe @pythonArgs -c $zipScript $bundle $zipPath
+        $zipScriptFile = Join-Path $stage 'make-zip.py'
+        Set-Content -LiteralPath $zipScriptFile -Value $zipScript -Encoding ascii
+        & $pythonExe @pythonArgs $zipScriptFile $bundle $zipPath
         if ($LASTEXITCODE -ne 0) { throw "Failed to create ZIP archive at $zipPath" }
     } else {
         Compress-Archive -Path $bundle -DestinationPath $zipPath -CompressionLevel Optimal
@@ -236,7 +238,9 @@ with open(dst_path, "wb") as f:
     f.write(header)
     f.write(comp)
 '@
-        & $pythonExe @pythonArgs -c $lzmaScript $tarPath $lzmaPath
+        $lzmaScriptFile = Join-Path $stage 'make-lzma.py'
+        Set-Content -LiteralPath $lzmaScriptFile -Value $lzmaScript -Encoding ascii
+        & $pythonExe @pythonArgs $lzmaScriptFile $tarPath $lzmaPath
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $lzmaPath)) {
             throw "Failed to compress solid tar payload with BCJ x86 + LZMA1"
         }

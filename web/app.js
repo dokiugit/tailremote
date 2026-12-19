@@ -14,6 +14,20 @@ function startViewer() {
   document.body.classList.add('view-mode');
   $('viewer').hidden = false;
   const video = $('screen');
+  const wsCanvas = $('wsCanvas');
+  // WebSocket/TCP fallback transport: selected by ?transport=ws (or the
+  // window.__tailremoteForceWs test override). WebRTC stays the default.
+  const useWsTransport = () =>
+    new URLSearchParams(location.search).get('transport') === 'ws' ||
+    window.__tailremoteForceWs === true;
+  function showWsCanvas() {
+    video.style.display = 'none';
+    wsCanvas.style.display = 'block';
+  }
+  function hideWsCanvas() {
+    wsCanvas.style.display = 'none';
+    video.style.display = '';
+  }
   const touchViewer =
     matchMedia('(pointer: coarse)').matches ||
     (navigator.maxTouchPoints > 0 && matchMedia('(max-width: 1024px)').matches && !matchMedia('(pointer: fine)').matches);
@@ -87,7 +101,7 @@ function startViewer() {
       clearTimeout(updatePollTimer);
       sessionStorage.removeItem('tailremote-updated-version');
       completedUpdateVersion = null;
-      if (current?.pc.connectionState === 'connected') {
+      if (current?.pc?.connectionState === 'connected' || current?.ws?.ready) {
         $('connection').hidden = true;
         $('connectionSub').hidden = true;
         current.armFirstFrameWatchdog?.();
@@ -373,7 +387,7 @@ function startViewer() {
         hudPathSession = null;
         return;
       }
-      if (session.pc.connectionState === 'disconnected' || session.pc.connectionState === 'failed') {
+      if (session.pc && (session.pc.connectionState === 'disconnected' || session.pc.connectionState === 'failed')) {
         setRevealNetState('err');
         return;
       }
@@ -651,11 +665,106 @@ function startViewer() {
     if (!session) return;
     clearFirstFrameWatchdog(session, false);
     if (session === current) input.releaseAll({ cancelPaste: true });
-    session.pc.close();
+    if (session.pc) session.pc.close();
+    if (session.ws) {
+      session.ws.close();
+      hideWsCanvas();
+    }
     if (session.id) {
       const path = '/api/sessions/' + encodeURIComponent(session.id);
       fetch(path, { method: 'DELETE', keepalive: pageExit }).catch(() => {});
     }
+  }
+
+  // The host took the session over from another desktop (reverse control).
+  // Works for both transports: a WebRTC session has `pc`, a WebSocket
+  // session has `ws`.
+  function directionSwitched(session) {
+    if (current !== session) return;
+    suppressAutoReconnect = true;
+    clearAutoReconnect(true);
+    clearFirstFrameWatchdog(session, true);
+    ++version;
+    current = null;
+    input.releaseAll({ cancelPaste: true });
+    if (session.pc) session.pc.close();
+    if (session.ws) session.ws.close();
+    video.srcObject = null;
+    hideWsCanvas();
+    resetRemoteCursor();
+    showConnection(t('conn.directionSwitched'), true);
+  }
+
+  // Shared control-message handler for the DataChannel (WebRTC) and the
+  // WebSocket (fallback). `data` is a string from the DataChannel, or an
+  // already-parsed object / bare string from the WebSocket transport
+  // (WsStream parses JSON text frames and forwards non-JSON text verbatim).
+  async function handleControlMessage(data, session, selection) {
+    if (session !== current) return;
+    if (typeof data === 'string' && data.startsWith('{')) {
+      try {
+        data = JSON.parse(data);
+      } catch {
+        return; // Ignore malformed control payload.
+      }
+    }
+    if (data && typeof data === 'object') {
+      const msg = data;
+      try {
+        if (msg?.type === 'stream-info' && current === session) {
+          // WebSocket-only: the host's first text frame. Carries the
+          // sessionID (needed for DELETE / stats) and the negotiated codec.
+          session.id = msg.sessionID || session.id;
+          return;
+        }
+        if (msg?.type === 'host-update-state' && current === session) {
+          receiveHostUpdate(msg.update);
+          return;
+        }
+        if (msg?.type === 'direction-switched') {
+          directionSwitched(session);
+          return;
+        }
+        if (msg?.type === 'host-language' && typeof msg.language === 'string') {
+          setHostLanguage(msg.language);
+          return;
+        }
+        if (msg?.type === 'cursor-embedded' && current === session) {
+          stage.classList.toggle('cursor-embedded', !!msg.embedded);
+          return;
+        }
+        if (msg?.type === 'cursor-shape' && current === session && typeof msg.cursor === 'string') {
+          const allowed = new Set([
+            'default', 'text', 'pointer', 'ew-resize', 'ns-resize', 'nwse-resize',
+            'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing'
+          ]);
+          const nextCursor = allowed.has(msg.cursor) ? msg.cursor : 'default';
+          stage.style.cursor = allowed.has(msg.cursor) ? msg.cursor : '';
+          setTouchCursorShape(nextCursor);
+          return;
+        }
+        await transfer.handleRemoteMessage(msg);
+      } catch {
+        // Ignore malformed control payload.
+      }
+      return;
+    }
+    if (data === 'display-configuration-changed' && current === session && isSelectionCurrent(selection)) {
+      try {
+        const status = await api('/api/status');
+        if (current !== session || !isSelectionCurrent(selection)) return;
+        const next = status.displays.find(d => d.id === display.id);
+        if (next) await selectDisplay(next, false, beginSelection(), false);
+        else {
+          stopSession();
+          display = null;
+          suppressAutoReconnect = true;
+          showConnection(t('conn.displayGone'), true);
+        }
+      } catch (err) { if (current === session && isSelectionCurrent(selection)) showConnection(err.message,true); }
+      return;
+    }
+    if (data === 'direction-switched') directionSwitched(session);
   }
 
   const tabId = Math.random().toString(36).slice(2);
@@ -700,6 +809,16 @@ function startViewer() {
       showConnection(t('conn.connectingTo', { name: host.name }));
     }
     try {
+      // WebSocket/TCP fallback transport (?transport=ws). The analogue of
+      // the WebRTC branch below: one WebSocket carries TRV1 video frames
+      // (decoded with WebCodecs to the canvas) and the same JSON
+      // input/control messages the DataChannel carries. Audio is not
+      // available over this transport (v1). The shared catch below
+      // handles connect failures (including the WS error UI).
+      if (useWsTransport()) {
+        await connectViaWebSocket(generation);
+        return;
+      }
       if (!window.RTCPeerConnection) throw new Error(t('conn.noWebRTC'));
       const pc = new RTCPeerConnection({ iceServers: [] });
       const channel = pc.createDataChannel('input');
@@ -716,73 +835,7 @@ function startViewer() {
       current = session;
       startSlowConnectDiag(session);
       const selection = selectionGeneration;
-      const directionSwitched = () => {
-        if (current !== session) return;
-        suppressAutoReconnect = true;
-        clearAutoReconnect(true);
-        clearFirstFrameWatchdog(session, true);
-        ++version;
-        current = null;
-        input.releaseAll({ cancelPaste: true });
-        session.pc.close();
-        video.srcObject = null;
-        resetRemoteCursor();
-        showConnection(t('conn.directionSwitched'), true);
-      };
-      channel.onmessage = async ({ data }) => {
-        if (session !== current) return;
-        if (typeof data === 'string' && data.startsWith('{')) {
-          try {
-            const msg = JSON.parse(data);
-            if (msg?.type === 'host-update-state' && current === session) {
-              receiveHostUpdate(msg.update);
-              return;
-            }
-            if (msg?.type === 'direction-switched') {
-              directionSwitched();
-              return;
-            }
-            if (msg?.type === 'host-language' && typeof msg.language === 'string') {
-              setHostLanguage(msg.language);
-              return;
-            }
-            if (msg?.type === 'cursor-embedded' && current === session) {
-              stage.classList.toggle('cursor-embedded', !!msg.embedded);
-              return;
-            }
-            if (msg?.type === 'cursor-shape' && current === session && typeof msg.cursor === 'string') {
-              const allowed = new Set([
-                'default', 'text', 'pointer', 'ew-resize', 'ns-resize', 'nwse-resize',
-                'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing'
-              ]);
-              const nextCursor = allowed.has(msg.cursor) ? msg.cursor : 'default';
-              stage.style.cursor = allowed.has(msg.cursor) ? msg.cursor : '';
-              setTouchCursorShape(nextCursor);
-              return;
-            }
-            await transfer.handleRemoteMessage(msg);
-          } catch {
-            // Ignore malformed control payload.
-          }
-          return;
-        }
-        if (data === 'display-configuration-changed' && current === session && isSelectionCurrent(selection)) {
-          try {
-            const status = await api('/api/status');
-            if (current !== session || !isSelectionCurrent(selection)) return;
-            const next = status.displays.find(d => d.id === display.id);
-            if (next) await selectDisplay(next, false, beginSelection(), false);
-            else {
-              stopSession();
-              display = null;
-              suppressAutoReconnect = true;
-              showConnection(t('conn.displayGone'), true);
-            }
-          } catch (err) { if (current === session && isSelectionCurrent(selection)) showConnection(err.message,true); }
-          return;
-        }
-        if (data === 'direction-switched') directionSwitched();
-      };
+      channel.onmessage = ({ data }) => handleControlMessage(data, session, selection);
       const stream = new MediaStream();
       let firstFrameReady = false;
       const isStreamReady = () => video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
@@ -982,6 +1035,117 @@ function startViewer() {
     }
   }
 
+  // WebSocket/TCP fallback transport (GET /api/stream). The analogue of
+  // the WebRTC branch in connect(): creates a WsStream, decodes TRV1
+  // frames with WebCodecs to the canvas, and routes the same JSON
+  // input/control messages the DataChannel carries over the socket.
+  // Audio is not available over this transport (v1), so the sound
+  // button stays disabled. The viewer is H.264-only (ws-stream.js
+  // drops H.265 frames), so the codec is forced to H264 here even if
+  // the user preference says otherwise.
+  async function connectViaWebSocket(generation) {
+    const params = new URLSearchParams();
+    params.set('displayID', display.id);
+    params.set('fps', String(prefs.fps));
+    if (prefs.maxBitrate !== 'auto') params.set('maxBitrate', String(Number(prefs.maxBitrate) * 1000000));
+    params.set('codec', 'H264');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = proto + '//' + location.host + '/api/stream?' + params.toString();
+    if (typeof window.WsStream !== 'function') {
+      throw new Error('WebSocket fallback (ws-stream.js) did not load');
+    }
+    const selection = selectionGeneration;
+    const session = {
+      ws: null,
+      sendInput: null,
+      sendRaw: (text) => { if (session.ws) session.ws.sendRaw(text); },
+      audio: false,
+      id: null,
+      firstFrameTimer: null,
+      armFirstFrameWatchdog: null,
+    };
+    // Swap the presentation element before connecting, so a failed
+    // connect never leaves a half-visible video element behind.
+    showWsCanvas();
+    let firstFrameReady = false;
+    const markFirstFrameReady = () => {
+      if (firstFrameReady) return;
+      firstFrameReady = true;
+      clearFirstFrameWatchdog(session, true);
+      clearAutoReconnect(true);
+      if (completedUpdateVersion !== null) {
+        transfer.showToast(t('update.completedToast', { version: completedUpdateVersion }), 5000);
+        completedUpdateVersion = null;
+      }
+      clearTimeout(connectOverlayTimer);
+      clearSlowConnect();
+      $('connection').hidden = true;
+      refreshSound();
+      if (!panel.open) stage.focus({ preventScroll: true });
+      if (!hasPlayedFirstFrame) {
+        hasPlayedFirstFrame = true;
+        initialHideUntil = performance.now() + 2800;
+        reveal(2800);
+      } else {
+        scheduleHide();
+      }
+    };
+    session.onFirstFrame = markFirstFrameReady;
+    const stream = new window.WsStream({
+      url,
+      canvas: wsCanvas,
+      onControl: (msg) => handleControlMessage(msg, session, selection),
+      onState: (state, detail) => {
+        if (current !== session) return;
+        if (state === 'decoding') {
+          markFirstFrameReady();
+          return;
+        }
+        // Only reconnect if we were actually streaming (a frame arrived).
+        // An initial-connect failure is handled by the catch in connect()
+        // and must not double-schedule a reconnect from here.
+        if ((state === 'closed' || state === 'error') && firstFrameReady) {
+          if (!suppressAutoReconnect && display) scheduleAutoReconnect(t('conn.lost'));
+        }
+      },
+    });
+    session.ws = stream;
+    // Input transport: adapt the WsStream to the shape inputSender
+    // expects (readyState / bufferedAmount / send, plus the
+    // bufferedAmountLowThreshold / onbufferedamountlow properties it
+    // assigns). There is a single WebSocket, so both logical channels
+    // ('input' ordered and 'mouse' unordered) map onto it; pointer
+    // moves carry absolute coordinates and are idempotent, so sharing
+    // the ordered stream is correct.
+    const makeChannel = () => {
+      const ch = {
+        get readyState() { return stream.ready ? 'open' : 'connecting'; },
+        get bufferedAmount() { return stream.ws ? stream.ws.bufferedAmount : 0; },
+        send: (s) => stream.sendRaw(s),
+      };
+      return ch;
+    };
+    session.sendInput = inputSender(makeChannel(), makeChannel());
+    current = session;
+    try {
+      await stream.connect(10000);
+    } catch (err) {
+      // Restore the <video> element so a retry / mode switch is clean.
+      hideWsCanvas();
+      throw err;
+    }
+    if (generation !== version) {
+      // A newer connect() superseded us while we were connecting.
+      retire(session);
+      return;
+    }
+    // The host sends stream-info (with sessionID) as its first text
+    // frame; handleControlMessage stores it on the session. The
+    // WsStream sends 'video-ready' on open and requests keyframes on
+    // stalls itself. No audio over this transport: the sound button
+    // stays disabled (connect() leaves it disabled here).
+  }
+
   function codecName(name) {
     return String(name)
       .replace(/^video\//i, '')
@@ -1000,7 +1164,7 @@ function startViewer() {
 
   $('sound').onclick = async () => {
     const session = current;
-    if (!prefs || !session?.id) return;
+    if (!prefs || !session?.id || !session?.pc) return; // audio is WebRTC-only; WS mode has no audio
     const enable = !(prefs.audio && !video.muted);
     prefs.audio = enable;
     save();

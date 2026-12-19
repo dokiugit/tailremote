@@ -171,21 +171,54 @@ bool compileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& blob) 
 }
 } // namespace
 
+// Thread-local Desktop-construction step, for diagnostics (see Desktop.h).
+// The VideoPipeline worker constructs each Desktop on its own thread, so
+// the step recorded here is exactly how far the failing constructor got.
+// Reset to "entry" at the start of every construction; "done" on success.
+thread_local const char* t_desktopCtorStep = "entry";
+
+const char* desktopCtorStep() {
+    return t_desktopCtorStep;
+}
+
 Desktop::Desktop(const Display& display) : bounds_(display.bounds), displayName_(display.name), outputDevice_(display.output) {
-    check(D3D11CreateDevice(display.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+    t_desktopCtorStep = "entry";
+    // The Microsoft Basic Render Driver (RDP session) rejects device creation
+    // on its adapter (DXGI_ERROR_UNSUPPORTED, 0x887a0004): fall back to the
+    // WARP software rasterizer. Output duplication fails on a foreign device
+    // and the GraphicsCapture fallback below takes over, so capture still works.
+    // A final attempt drops VIDEO_SUPPORT (only needed by the video-processor
+    // colour-conversion fallback; the HLSL path does not need it).
+    t_desktopCtorStep = "D3D11CreateDevice";
+    HRESULT deviceHr = D3D11CreateDevice(display.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
           D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-          nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_), "Create capture device");
+          nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
+    if (FAILED(deviceHr)) {
+        deviceHr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+              D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+              nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
+    }
+    if (FAILED(deviceHr)) {
+        deviceHr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+              D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+              nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_);
+    }
+    check(deviceHr, "Create capture device");
+    t_desktopCtorStep = "D3D multithread protection";
     ComPtr<ID3D10Multithread> protection;
     check(context_.As(&protection), "D3D multithread protection");
     protection->SetMultithreadProtected(TRUE);
+    t_desktopCtorStep = "Get display geometry";
     DXGI_OUTPUT_DESC desc{};
     check(display.output->GetDesc(&desc), "Get display geometry");
     monitor_ = desc.Monitor;
+    t_desktopCtorStep = "Get capture adapter LUID";
     DXGI_ADAPTER_DESC1 adapter{};
     check(display.adapter->GetDesc1(&adapter), "Get capture adapter LUID");
     adapterLuid_ = adapter.AdapterLuid;
     monitorCapture_ = !display.window;
     if (monitorCapture_) switchToInputDesktop();
+    t_desktopCtorStep = "openDefaultCapture/DuplicateOutput";
     if (display.window) {
         graphics_ = std::make_unique<GraphicsCapture>(monitor_, device_.Get(), display.window);
     } else if (isSecureDesktopActive()) {
@@ -198,6 +231,7 @@ Desktop::Desktop(const Display& display) : bounds_(display.bounds), displayName_
     const UINT w = display.bounds.right - display.bounds.left, h = display.bounds.bottom - display.bounds.top;
     width_ = std::max(2, int(w) & ~1);
     height_ = std::max(2, int(h) & ~1);
+    t_desktopCtorStep = "Create NV12 surface";
     D3D11_TEXTURE2D_DESC target{};
     target.Width = width_;
     target.Height = height_;
@@ -208,9 +242,12 @@ Desktop::Desktop(const Display& display) : bounds_(display.bounds), displayName_
         target.BindFlags = D3D11_BIND_RENDER_TARGET;
         check(device_->CreateTexture2D(&target, nullptr, &surface_), "Create NV12 surface");
     }
+    t_desktopCtorStep = "initNv12Shader";
     if (!initNv12Shader()) {
+        t_desktopCtorStep = "initVideoProcessorFallback";
         initVideoProcessorFallback(w, h);
     }
+    t_desktopCtorStep = "done";
 }
 
 const char* Desktop::captureMode() const {

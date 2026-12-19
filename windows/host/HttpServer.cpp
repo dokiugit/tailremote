@@ -1,4 +1,5 @@
 #include "HttpServer.h"
+#include "WsStream.h"
 #include <ws2tcpip.h>
 #include <algorithm>
 #include <array>
@@ -456,6 +457,22 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         res.stopFlag = &stopping_;
         int status = headers(input, req);
         if (!status) break;
+        // --- WebSocket upgrade (TailRemote fallback transport) ---
+        // Runs BEFORE any route dispatch: after the 101 response the socket
+        // is no longer HTTP, so serve() must not loop for another request.
+        if (status == 200) {
+            auto up = std::find_if(upgrades.begin(), upgrades.end(), [&](const UpgradeRoute& u) {
+                return u.path == req.path;
+            });
+            if (up != upgrades.end() && tv::ws::WsStream::isUpgradeRequest(req)) {
+                // N1: input.pending is a view into Input::buffer — copy it
+                // before the handler runs (normally empty for a GET upgrade;
+                // must still be passed through for pipelined clients).
+                std::vector<uint8_t> buffered(input.pending.begin(), input.pending.end());
+                up->handler(s, req, std::move(buffered));
+                return; // handler owned the socket until it ended; do not keep-alive
+            }
+        }
         bool chunked = req.has_header("transfer-encoding");
         bool consumed = !chunked && !req.contentLength;
         auto expect = lower(req.get_header_value("expect"));

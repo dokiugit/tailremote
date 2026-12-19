@@ -5,6 +5,7 @@
 #include <d3d11_1.h>
 #include <sddl.h>
 #include <algorithm>
+#include <cstdio>
 #include <iterator>
 #include <memory>
 #include <thread>
@@ -65,20 +66,69 @@ bool isLocalTray(HANDLE pipe) {
 }
 
 enum class IO { Received, Empty, Closed };
-template<typename T> IO receive(HANDLE pipe, T& message) {
-    DWORD bytes{};
-    OVERLAPPED io{};
-    if (ReadFile(pipe, &message, sizeof(message), &bytes, &io) ||
-        (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(pipe, &io, &bytes, TRUE)))
-        return bytes == sizeof(message) ? IO::Received : IO::Closed;
-    return GetLastError() == ERROR_NO_DATA ? IO::Empty : IO::Closed;
+template<typename T> IO receive(HANDLE pipe, T& value, DWORD timeoutMs = 0) {
+    // Fast-path polling: nol alokasi event & nol CancelIoEx jika tidak ada pesan masuk
+    if (timeoutMs == 0) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+            return IO::Closed;
+        }
+        if (available == 0) {
+            return IO::Empty;
+        }
+    }
+
+    winrt::handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return IO::Closed;
+
+    OVERLAPPED ov{};
+    ov.hEvent = event.get();
+    DWORD bytes = 0;
+    if (!ReadFile(pipe, &value, sizeof(value), &bytes, &ov)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) return IO::Closed;
+
+        DWORD waitTimeout = (timeoutMs == 0) ? 50 : timeoutMs;
+        DWORD wait = WaitForSingleObject(ov.hEvent, waitTimeout);
+        if (wait == WAIT_TIMEOUT) {
+            CancelIoEx(pipe, &ov);
+            // Wajib tunggu pembatalan selesai sebelum ov & value keluar dari scope
+            if (!GetOverlappedResult(pipe, &ov, &bytes, TRUE)) {
+                return (GetLastError() == ERROR_OPERATION_ABORTED) ? IO::Empty : IO::Closed;
+            }
+            return (bytes == sizeof(value)) ? IO::Received : IO::Closed;
+        }
+        if (wait != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &bytes, FALSE)) {
+            if (wait != WAIT_OBJECT_0) {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+            }
+            return IO::Closed;
+        }
+    }
+    return (bytes == sizeof(value)) ? IO::Received : IO::Closed;
 }
 
-template<typename T> bool send(HANDLE pipe, const T& message) {
-    DWORD bytes{};
-    OVERLAPPED io{};
-    return (WriteFile(pipe, &message, sizeof(message), &bytes, &io) ||
-        (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(pipe, &io, &bytes, TRUE))) && bytes == sizeof(message);
+template<typename T> bool send(HANDLE pipe, const T& value, DWORD timeoutMs = 1000) {
+    winrt::handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return false;
+
+    OVERLAPPED ov{};
+    ov.hEvent = event.get();
+    DWORD bytes = 0;
+    if (!WriteFile(pipe, &value, sizeof(value), &bytes, &ov)) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        DWORD wait = WaitForSingleObject(ov.hEvent, timeoutMs);
+        if (wait != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &ov);
+            DWORD dummy = 0;
+            GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(pipe, &ov, &bytes, FALSE)) return false;
+    }
+    return bytes == sizeof(value);
 }
 
 struct Target {
@@ -100,12 +150,44 @@ Target findTarget(const StartRequest& request) {
     throw std::runtime_error("Monitor unavailable on requested adapter");
 }
 
-void serveCapture(HANDLE pipe, const StartRequest& request, Security& security, const std::atomic_bool& quitting) {
+void serveCaptureImpl(HANDLE pipe, const StartRequest& request, Security& security, const std::atomic_bool& quitting) {
+    wchar_t startLog[160]{};
+    swprintf_s(startLog, L"TailRemote WGC bridge: serveCapture start (width=%u, height=%u, cursor=%u)\n",
+        request.width, request.height, request.cursor);
+    OutputDebugStringW(startLog);
     auto target = findTarget(request);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    winrt::check_hresult(D3D11CreateDevice(target.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context));
+    // The Microsoft Basic Render Driver (RDP session) rejects device creation
+    // on its adapter (DXGI_ERROR_UNSUPPORTED, 0x887a0004): fall back to the
+    // WARP software rasterizer, mirroring Desktop.cpp. BGRA_SUPPORT stays
+    // enabled on both attempts (required for WGC / IDirect3DDevice interop).
+    HRESULT deviceHr = D3D11CreateDevice(target.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
+    if (FAILED(deviceHr)) {
+        wchar_t warpLog[160]{};
+        swprintf_s(warpLog, L"TailRemote WGC bridge: hardware D3D11 device creation failed (hr=0x%08X), falling back to WARP\n",
+            static_cast<unsigned int>(deviceHr));
+        OutputDebugStringW(warpLog);
+        deviceHr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
+    }
+    winrt::check_hresult(deviceHr);
+    // Log the active D3D11 adapter (Description/VendorId/DeviceId) so the
+    // hardware-vs-WARP path is visible in DebugView. WARP (Microsoft Basic
+    // Render Driver) is VendorId 0x1414, DeviceId 0x8c.
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> activeAdapter;
+    DXGI_ADAPTER_DESC activeDesc{};
+    if (SUCCEEDED(device.As(&dxgiDevice)) &&
+        SUCCEEDED(dxgiDevice->GetAdapter(&activeAdapter)) &&
+        SUCCEEDED(activeAdapter->GetDesc(&activeDesc))) {
+        wchar_t adapterLog[220]{};
+        swprintf_s(adapterLog,
+            L"TailRemote WGC bridge: active D3D11 adapter='%s' (VendorId=0x%04X, DeviceId=0x%04X)\n",
+            activeDesc.Description, activeDesc.VendorId, activeDesc.DeviceId);
+        OutputDebugStringW(adapterLog);
+    }
     ComPtr<ID3D10Multithread> protection;
     winrt::check_hresult(context.As(&protection));
     protection->SetMultithreadProtected(TRUE);
@@ -131,24 +213,45 @@ void serveCapture(HANDLE pipe, const StartRequest& request, Security& security, 
         DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, name.c_str(), shared.put()));
     winrt::handle event(CreateEventW(&security.attributes, FALSE, FALSE, (name + L".Frame").c_str()));
     winrt::check_bool(bool(event));
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        OutputDebugStringW(L"TailRemote WGC bridge: serveCapture Frame event already exists, exiting\n");
+        return;
+    }
     GraphicsCapture capture(target.monitor, device.Get(), nullptr, request.cursor != 0, true);
-    if (!send(pipe, reply)) return;
+    if (!send(pipe, reply)) {
+        OutputDebugStringW(L"TailRemote WGC bridge: serveCapture send(Ready) failed, exiting\n");
+        return;
+    }
 
     auto attachDeadline = GetTickCount64() + 1000;
     bool clientReady = false;
     while (!quitting) {
         DWORD cursor{};
         auto control = receive(pipe, cursor);
-        if (control == IO::Closed) return;
+        if (control == IO::Closed) {
+            OutputDebugStringW(L"TailRemote WGC bridge: serveCapture IO::Closed from client, exiting\n");
+            return;
+        }
         if (!clientReady) {
             if (control == IO::Received && cursor == attached) clientReady = true;
-            else if (control == IO::Received || GetTickCount64() >= attachDeadline) return;
+            else if (control == IO::Received || GetTickCount64() >= attachDeadline) {
+                wchar_t attachLog[192]{};
+                swprintf_s(attachLog,
+                    L"TailRemote WGC bridge: serveCapture attach failed (control=%d, cursor=%u, timedOut=%d), exiting\n",
+                    static_cast<int>(control), cursor, GetTickCount64() >= attachDeadline ? 1 : 0);
+                OutputDebugStringW(attachLog);
+                return;
+            }
             else Sleep(1);
             continue;
         }
         if (control == IO::Received) {
-            if (cursor > 1) return;
+            if (cursor > 1) {
+                wchar_t cursorLog[160]{};
+                swprintf_s(cursorLog, L"TailRemote WGC bridge: serveCapture invalid cursor value=%u, exiting\n", cursor);
+                OutputDebugStringW(cursorLog);
+                return;
+            }
             capture.setCursor(cursor != 0);
         }
         bool resized = false;
@@ -167,9 +270,38 @@ void serveCapture(HANDLE pipe, const StartRequest& request, Security& security, 
             winrt::check_bool(SetEvent(event.get()));
         });
         if (resized) {
-            if (send(pipe, Reply{Status::Recreate})) SetEvent(event.get());
+            bool recreateSent = send(pipe, Reply{Status::Recreate});
+            wchar_t resizeLog[160]{};
+            swprintf_s(resizeLog, L"TailRemote WGC bridge: serveCapture resized, Recreate sent=%d, exiting\n",
+                recreateSent ? 1 : 0);
+            OutputDebugStringW(resizeLog);
+            if (recreateSent) SetEvent(event.get());
             return;
         }
+    }
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture quitting, exiting normally\n");
+}
+
+// Logging wrapper: catch (and rethrow) so every exception leaving serveCapture
+// is recorded with its HRESULT/message before servePipe handles it. No logic change.
+void serveCapture(HANDLE pipe, const StartRequest& request, Security& security, const std::atomic_bool& quitting) {
+    try {
+        serveCaptureImpl(pipe, request, security, quitting);
+    } catch (const winrt::hresult_error& e) {
+        winrt::hstring msg = e.message();
+        wchar_t log[512]{};
+        swprintf_s(log, L"TailRemote WGC bridge: serveCapture caught hresult_error hr=0x%08X msg=%s\n",
+            static_cast<unsigned int>(e.code()), msg.c_str());
+        OutputDebugStringW(log);
+        throw;
+    } catch (const std::exception& e) {
+        wchar_t log[512]{};
+        swprintf_s(log, L"TailRemote WGC bridge: serveCapture caught std::exception what=%hs\n", e.what());
+        OutputDebugStringW(log);
+        throw;
+    } catch (...) {
+        OutputDebugStringW(L"TailRemote WGC bridge: serveCapture caught unknown exception\n");
+        throw;
     }
 }
 
@@ -178,17 +310,45 @@ void servePipe(HANDLE pipe, Security& security, const std::atomic_bool& quitting
     auto deadline = GetTickCount64() + 1000;
     while (!quitting && GetTickCount64() < deadline) {
         auto status = receive(pipe, request);
-        if (status == IO::Closed) return;
+        if (status == IO::Closed) {
+            OutputDebugStringW(L"TailRemote WGC bridge: servePipe IO::Closed from client, exiting\n");
+            return;
+        }
         if (status == IO::Empty) { Sleep(2); continue; }
         if (request.version != protocol || !request.width || !request.height ||
             request.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             request.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            request.display[CCHDEVICENAME - 1] != 0 || request.cursor > 1) return;
-        if (!send(pipe, Reply{Status::Starting})) return;
+            request.display[CCHDEVICENAME - 1] != 0 || request.cursor > 1) {
+            OutputDebugStringW(L"TailRemote WGC bridge: servePipe invalid StartRequest, exiting\n");
+            return;
+        }
+        if (!send(pipe, Reply{Status::Starting})) {
+            OutputDebugStringW(L"TailRemote WGC bridge: servePipe send(Starting) failed, exiting\n");
+            return;
+        }
         try { serveCapture(pipe, request, security, quitting); }
-        catch (...) { send(pipe, Reply{Status::Unsupported}); }
+        catch (const winrt::hresult_error& e) {
+            winrt::hstring msg = e.message();
+            wchar_t log[512]{};
+            swprintf_s(log, L"TailRemote WGC bridge: servePipe caught hresult_error hr=0x%08X msg=%s\n",
+                static_cast<unsigned int>(e.code()), msg.c_str());
+            OutputDebugStringW(log);
+            send(pipe, Reply{Status::Unsupported});
+        }
+        catch (const std::exception& e) {
+            wchar_t log[512]{};
+            swprintf_s(log, L"TailRemote WGC bridge: servePipe caught std::exception what=%hs\n", e.what());
+            OutputDebugStringW(log);
+            send(pipe, Reply{Status::Unsupported});
+        }
+        catch (...) {
+            OutputDebugStringW(L"TailRemote WGC bridge: servePipe caught unknown exception\n");
+            send(pipe, Reply{Status::Unsupported});
+        }
+        OutputDebugStringW(L"TailRemote WGC bridge: servePipe serveCapture returned, exiting\n");
         return;
     }
+    OutputDebugStringW(L"TailRemote WGC bridge: servePipe deadline expired or quitting, exiting\n");
 }
 }
 
@@ -216,8 +376,15 @@ void runWgcTrayBridgeServer(const std::atomic_bool& quitting) {
                 kMaxBridgeClients, 4096, 4096, 0, &security.attributes));
         };
 
+        OutputDebugStringW(L"TailRemote WGC bridge: server starting\n");
         winrt::file_handle pipe = createInstance(true);
-        if (!pipe) return;
+        if (!pipe) {
+            DWORD err = GetLastError();
+            wchar_t log[192]{};
+            swprintf_s(log, L"TailRemote WGC bridge: createInstance(true) failed (err=%lu), server exiting\n", err);
+            OutputDebugStringW(log);
+            return;
+        }
         while (!quitting) {
             reapWorkers();
             if (!pipe) {
@@ -227,26 +394,54 @@ void runWgcTrayBridgeServer(const std::atomic_bool& quitting) {
                 }
                 pipe = createInstance(false);
                 if (!pipe) {
+                    DWORD err = GetLastError();
+                    wchar_t log[192]{};
+                    swprintf_s(log, L"TailRemote WGC bridge: createInstance(false) failed (err=%lu), retrying in 50ms\n", err);
+                    OutputDebugStringW(log);
                     Sleep(50);
                     continue;
                 }
             }
+            // Dedicated manual-reset event for the accept OVERLAPPED. Waiting on
+            // the pipe handle itself is unreliable (its signal state collides
+            // with other I/O on the handle), so wait on this event instead.
+            // RAII: closed automatically at the end of this iteration.
+            winrt::handle acceptEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
             OVERLAPPED accept{};
+            accept.hEvent = acceptEvent.get();
             DWORD bytes{};
             if (!ConnectNamedPipe(pipe.get(), &accept)) {
                 auto error = GetLastError();
                 if (error == ERROR_IO_PENDING) {
-                    while (!quitting && WaitForSingleObject(pipe.get(), 100) == WAIT_TIMEOUT) {
+                    while (!quitting && WaitForSingleObject(acceptEvent.get(), 100) == WAIT_TIMEOUT) {
                         reapWorkers();
                     }
                     if (quitting) CancelIoEx(pipe.get(), &accept);
                     if (!GetOverlappedResult(pipe.get(), &accept, &bytes, TRUE)) {
+                        DWORD err = GetLastError();
+                        wchar_t log[192]{};
+                        swprintf_s(log, L"TailRemote WGC bridge: accept GetOverlappedResult failed (err=%lu), disconnecting\n", err);
+                        OutputDebugStringW(log);
                         DisconnectNamedPipe(pipe.get());
                         continue;
                     }
                 } else if (error != ERROR_PIPE_CONNECTED) {
-                    if (error != ERROR_NO_DATA) break;
+                    if (error == ERROR_NO_DATA) {
+                        DisconnectNamedPipe(pipe.get());
+                        continue;
+                    }
+                    // Any other ConnectNamedPipe error used to kill the whole bridge
+                    // server (break) — that is the pipe-GONE branch: the thread died
+                    // after session 1 and no pipe was ever recreated. Recreate the
+                    // listening instance instead so the bridge survives the error.
+                    wchar_t acceptLog[160]{};
+                    swprintf_s(acceptLog,
+                        L"TailRemote WGC bridge: ConnectNamedPipe failed (error=%lu), recreating pipe instance\n",
+                        error);
+                    OutputDebugStringW(acceptLog);
                     DisconnectNamedPipe(pipe.get());
+                    pipe = winrt::file_handle{};
+                    Sleep(50);
                     continue;
                 }
             }
@@ -257,7 +452,10 @@ void runWgcTrayBridgeServer(const std::atomic_bool& quitting) {
                 try {
                     winrt::init_apartment();
                     struct Uninit { ~Uninit() { winrt::uninit_apartment(); } } uninit;
-                    DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+                    // PIPE_NOWAIT is not supported combined with FILE_FLAG_OVERLAPPED
+                    // (LAN Manager 2.0 compatibility mode); send()/receive() already
+                    // use OVERLAPPED + GetOverlappedResult.
+                    DWORD mode = PIPE_READMODE_MESSAGE;
                     if (SetNamedPipeHandleState(p.get(), &mode, nullptr, nullptr)) {
                         servePipe(p.get(), security, quitting);
                         // DisconnectNamedPipe discards unread replies. Give the client time to read and close.
@@ -266,10 +464,33 @@ void runWgcTrayBridgeServer(const std::atomic_bool& quitting) {
                             PeekNamedPipe(p.get(), nullptr, 0, nullptr, nullptr, nullptr)) Sleep(2);
                     }
                     DisconnectNamedPipe(p.get());
-                } catch (...) {}
+                } catch (const winrt::hresult_error& e) {
+                    winrt::hstring msg = e.message();
+                    wchar_t log[512]{};
+                    swprintf_s(log, L"TailRemote WGC bridge: worker thread caught hresult_error hr=0x%08X msg=%s\n",
+                        static_cast<unsigned int>(e.code()), msg.c_str());
+                    OutputDebugStringW(log);
+                } catch (const std::exception& e) {
+                    wchar_t log[512]{};
+                    swprintf_s(log, L"TailRemote WGC bridge: worker thread caught std::exception what=%hs\n", e.what());
+                    OutputDebugStringW(log);
+                } catch (...) {
+                    OutputDebugStringW(L"TailRemote WGC bridge: worker thread caught unknown exception\n");
+                }
                 raw->done.store(true, std::memory_order_release);
             });
         }
+        OutputDebugStringW(L"TailRemote WGC bridge: server loop exiting (quitting)\n");
+    } catch (const winrt::hresult_error& e) {
+        winrt::hstring msg = e.message();
+        wchar_t log[512]{};
+        swprintf_s(log, L"TailRemote WGC bridge: runWgcTrayBridgeServer caught hresult_error hr=0x%08X msg=%s, server exiting\n",
+            static_cast<unsigned int>(e.code()), msg.c_str());
+        OutputDebugStringW(log);
+    } catch (const std::exception& e) {
+        wchar_t log[512]{};
+        swprintf_s(log, L"TailRemote WGC bridge: runWgcTrayBridgeServer caught std::exception what=%hs, server exiting\n", e.what());
+        OutputDebugStringW(log);
     } catch (...) { OutputDebugStringW(L"TailRemote WGC tray bridge unavailable\n"); }
 }
 
@@ -290,7 +511,8 @@ std::unique_ptr<WgcBridgeClient> WgcBridgeClient::connect(ID3D11Device* device, 
         state->pipe.attach(CreateFileW(pipeName().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
             OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
         if (!state->pipe || !isLocalTray(state->pipe.get())) return {};
-        DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+        // PIPE_NOWAIT is not supported combined with FILE_FLAG_OVERLAPPED; see worker thread.
+        DWORD mode = PIPE_READMODE_MESSAGE;
         if (!SetNamedPipeHandleState(state->pipe.get(), &mode, nullptr, nullptr)) return {};
         StartRequest start{};
         start.adapter = adapter;

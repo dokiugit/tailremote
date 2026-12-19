@@ -29,12 +29,27 @@ void mouse(DWORD flags, LONG x = 0, LONG y = 0, DWORD wheel = 0) {
     e.mi = {x, y, wheel, flags, 0, 0};
     sendInputs(1, &e);
 }
-void key(WORD vk, bool up) {
+void key(WORD vk, bool up, UINT scanOverride = 0) {
     INPUT e{};
     e.type = INPUT_KEYBOARD;
-    e.ki.wVk = vk;
-    auto scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
-    e.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (scan >> 8 ? KEYEVENTF_EXTENDEDKEY : 0);
+    // Send the hardware scancode, not just the virtual key: apps that read
+    // scancode/raw input (e.g. SAP GUI) ignore VK-only SendInput events,
+    // while KEYEVENTF_UNICODE text and pointer input still work.
+    // MAPVK_VK_TO_VSC_EX puts the E0/E1 prefix in the high byte.
+    const UINT scan = scanOverride ? scanOverride : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    const UINT prefix = (scan >> 8) & 0xFF;
+    if (scan != 0 && (prefix == 0 || prefix == 0xE0)) {
+        // With KEYEVENTF_SCANCODE the system ignores wVk; keep it 0.
+        e.ki.wVk = 0;
+        e.ki.wScan = static_cast<WORD>(scan & 0xFF);
+        e.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0) |
+                       (prefix == 0xE0 ? KEYEVENTF_EXTENDEDKEY : 0);
+    } else {
+        // No scancode mapping, or an E1 sequence (Pause/Break) that a single
+        // scancode event cannot represent: fall back to the virtual key.
+        e.ki.wVk = vk;
+        e.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (prefix ? KEYEVENTF_EXTENDEDKEY : 0);
+    }
     sendInputs(1, &e);
 }
 WORD virtualKey(std::string_view code) {
@@ -82,10 +97,13 @@ void Input::receive(std::string_view message) {
     if (type == "key") {
         WORD vk = virtualKey(e.str("code"));
         if (!vk || vk >= 256) return;
+        // NumpadEnter shares VK_RETURN with main Enter; only the scancode
+        // (E0 1C vs 1C) tells them apart.
+        const UINT scanOverride = e.str("code") == "NumpadEnter" ? 0xE01C : 0;
         const uint64_t bit = 1ULL << (vk & 63u);
         uint64_t& word = keys_[vk >> 6u];
-        if (action == "down") { key(vk, false); word |= bit; }
-        if (action == "up" && (word & bit)) { word &= ~bit; key(vk, true); }
+        if (action == "down") { key(vk, false, scanOverride); word |= bit; }
+        if (action == "up" && (word & bit)) { word &= ~bit; key(vk, true, scanOverride); }
     } else if (type == "text") {
         auto text = e.str("text");
         int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0);

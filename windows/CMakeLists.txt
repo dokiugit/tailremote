@@ -67,7 +67,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINAR
 find_path(OPUS_INCLUDE_DIR opus/tail_opus_celt.h PATHS "${OPUS_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
 find_library(OPUS_LIB opus PATHS "${OPUS_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
 
-add_library(rtc STATIC host/Input.cpp host/RtcMedia.cpp host/Session.cpp host/Loopback.cpp)
+add_library(rtc STATIC host/Input.cpp host/RtcMedia.cpp host/Session.cpp host/Loopback.cpp host/WsStream.cpp)
 target_include_directories(rtc PUBLIC "${HEADER_ROOT}" "${OPUS_INCLUDE_DIR}")
 target_compile_definitions(rtc PUBLIC _WIN32_WINNT=0x0A00)
 target_compile_options(rtc PUBLIC /utf-8)

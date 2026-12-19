@@ -1,0 +1,29 @@
+# Fork notes
+
+This repository is a fork of [LewisOrton/tailremote](https://github.com/LewisOrton/tailremote)
+by Lewis Orton — all credit for TailRemote itself goes to the original project.
+Please star/support the upstream project (see the Support link in README.md).
+
+TailRemote is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0); see [LICENSE](LICENSE). This fork keeps the same license and the
+upstream history/attribution intact.
+
+## What this fork changes
+
+Local modifications made while running TailRemote on a Windows Server host
+accessed over Tailscale, mainly around reaching a non-console (RDP) session:
+
+- WebSocket stream path (`windows/host/WsStream.*`, `web/ws-stream.js`) as an
+  alternative frame/control transport alongside WebRTC.
+- WGC tray bridge fixes (`windows/host/WgcTrayBridge.cpp`,
+  `windows/host/WgcTrayBridge_mta_fix.cpp`) for capturing the active desktop
+  session.
+- Input/session/desktop adjustments (`windows/host/Input.cpp`,
+  `Session.cpp`, `Desktop.cpp`, `RtcMedia.cpp`, `HostRoutes.cpp`,
+  `HttpServer.cpp`) and viewer tweaks (`web/app.js`, `web/index.html`,
+  `web/style.css`).
+- A GitHub Actions workflow (`.github/workflows/build-windows-ws.yml`) to
+  build the Windows host with the WebSocket stream enabled.
+
+These changes are offered back upstream if useful; until then they live here
+so the exact build we run is reproducible from source, as AGPL-3.0 intends.

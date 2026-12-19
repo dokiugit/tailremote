@@ -20,6 +20,7 @@
     <link rel="modulepreload" href="/panels.js" />
     <link rel="modulepreload" href="/transfer.js" />
     <link rel="modulepreload" href="/zoom.js" />
+    <script src="/ws-stream.js"></script>
     <script>
       if (location.search.includes('token=')) {
         const u = new URL(location.href);
@@ -38,6 +39,7 @@
       <div id="stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
         <div id="desktopExtent" aria-hidden="true" hidden></div>
         <video id="screen" autoplay muted playsinline></video>
+        <canvas id="wsCanvas" style="display:none"></canvas>
         <div id="touchCursor" aria-hidden="true" hidden>
           <svg viewBox="0 0 24 24" width="24" height="24">
             <path

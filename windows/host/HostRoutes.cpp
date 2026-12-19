@@ -2,11 +2,13 @@
 #include "DisplayModes.h"
 #include "Service.h"
 #include "VirtualDisplay.h"
+#include "WsStream.h"
 #include <objbase.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 
 namespace tv::host_detail {
@@ -34,6 +36,25 @@ int bitrateLimit(JsonVal body) {
     if (value.isNull()) return 50000000;
     if (!value.isInt()) throw std::invalid_argument("Expected an integer bitrate limit");
     return int(std::clamp(value.num(), 1., 50.)) * 1000000;
+}
+// Query-param parsers for GET /api/stream (WebSocket upgrade). Same clamps
+// as frameRate()/bitrateLimit() above, but the values arrive as strings.
+int queryFps(const std::string& value) {
+    if (value.empty()) return 30;
+    int v = 0;
+    auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), v);
+    if (ec != std::errc() || ptr != value.data() + value.size())
+        throw std::invalid_argument("Invalid fps");
+    for (int fps : {30, 60, 90, 120}) if (v == fps) return fps;
+    throw std::invalid_argument("Unsupported frame rate");
+}
+int queryBitrate(const std::string& value) {
+    if (value.empty()) return 4000000;
+    int v = 0;
+    auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), v);
+    if (ec != std::errc() || ptr != value.data() + value.size())
+        throw std::invalid_argument("Invalid maxBitrate");
+    return std::clamp(v, 300000, 50000000);
 }
 std::string renderAppleTouchIconPng() {
     HMODULE mod = GetModuleHandleW(nullptr);
@@ -617,6 +638,159 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
             throw;
         }
     });
+    // --- WebSocket/TCP fallback transport (GET /api/stream) ---
+    // Single-step: creates a Session and upgrades the connection to a
+    // WebSocket on it, atomically — the analogue of POST /api/offer for
+    // clients with no UDP route. Runs synchronously on the HttpServer
+    // worker thread until the stream ends.
+    // Pre-101 validation failures get a real HTTP error response (via
+    // WsStream::sendHttpError) instead of a bare TCP close, so the client
+    // can tell a 403/401/429/404/400 from a stream failure.
+    srv.set_upgrade_handler("/api/stream",
+        [&, isDirect, ownerOf](SOCKET socket, const Req& r, std::vector<uint8_t> buffered) {
+        auto fail = [&](int status, const char* msg) {
+            ws::WsStream::sendHttpError(socket, status, msg);
+            lastSessionError = msg;
+            lastSessionErrorAtMs = GetTickCount64();
+        };
+        if (!isDirect && !test && local(r)) { fail(403, "Open TailRemote from another tailnet device"); return; }
+        if (!test) wakeDisplay();
+
+        // Query params (same clamps as /api/offer's JSON body fields).
+        int fps = 30, cap = 4000000;
+        std::string codec = r.get_param_value("codec");
+        bool showCursor = r.get_param_value("showCursor") == "true";
+        try {
+            fps = queryFps(r.get_param_value("fps"));
+            cap = queryBitrate(r.get_param_value("maxBitrate"));
+        } catch (const std::exception& e) {
+            fail(400, e.what());
+            return;
+        }
+        const std::string displayID = r.get_param_value("displayID");
+        if (displayID.empty()) { fail(400, "Missing displayID"); return; }
+
+        std::string ip, dns, key = id();
+        auto owner = ownerOf(r);
+        Display targetDisplay{};
+        int failStatus = 0;
+        const char* failMsg = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            if (sessions.size() >= 8) {
+                failStatus = 429;
+                failMsg = "Host session limit reached";
+            } else if (isDirect) {
+                if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
+                    failStatus = 401;
+                    failMsg = "Authentication required.";
+                } else {
+                    ip = resolveDirectHostIP(r.get_header_value("Host"), owner);
+                    if (ip.empty()) {
+                        failStatus = 500;
+                        failMsg = "No active IPv4 interface available for Direct Network.";
+                    }
+                }
+            } else {
+                ip = net.ip;
+                if (ip.empty()) {
+                    failStatus = 500;
+                    failMsg = "No Tailscale IPv4 address";
+                } else if (!test) {
+                    for (const auto& peer : net.peers) for (const auto& address : peer.ips)
+                        if (address == owner) dns = peer.dns;
+                }
+            }
+            if (failStatus == 0) {
+                auto outputs = available();
+                auto d = std::find_if(outputs.begin(), outputs.end(),
+                                      [&](const auto& display) { return display.id == displayID; });
+                if (d == outputs.end()) {
+                    failStatus = 404;
+                    failMsg = "Display unavailable";
+                } else {
+                    targetDisplay = *d;
+                }
+            }
+        }
+        if (failStatus != 0) { fail(failStatus, failMsg); return; }
+        // Construct Session outside `mutex`, as /api/offer does.
+        std::shared_ptr<Session> session = std::make_shared<Session>(rtc, targetDisplay, fps, cap, showCursor);
+        int rejectStatus = 0;
+        const char* rejectMsg = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            if (sessions.size() >= 8) {
+                rejectStatus = 429;
+                rejectMsg = "Host session limit reached";
+            } else if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
+                rejectStatus = 401;
+                rejectMsg = "Authentication required.";
+            } else {
+                sessions.emplace(key, Active{owner, targetDisplay.id, ip, isDirect, session});
+                idleSince.reset();
+            }
+        }
+        if (rejectStatus != 0) { fail(rejectStatus, rejectMsg); return; }
+        // Reverse-control: the other desktop is controlling this one.
+        bool reverse = false;
+        if (!isDirect && !test) reverse = reverseActive(dns, false);
+        if (reverse) {
+            { std::lock_guard lock(mutex); sessions.erase(key); }
+            fail(409, "The other desktop is controlling this one.");
+            return;
+        }
+        bool gone = false;
+        { std::lock_guard lock(mutex); gone = !sessions.contains(key); }
+        if (gone) { fail(404, "Session closed"); return; }
+
+        auto ws = std::make_shared<ws::WsStream>(socket, std::move(buffered));
+        if (!ws::WsStream::sendHandshake(socket, r.get_header_value("sec-websocket-key"))) {
+            { std::lock_guard lock(mutex); sessions.erase(key); }
+            lastSessionError = "WebSocket handshake failed";
+            lastSessionErrorAtMs = GetTickCount64();
+            return;
+        }
+        // Wire Session <-> WsStream. The weak_ptr in Session breaks the cycle:
+        // Session -> weak_ptr<WsStream>; this lambda -> shared_ptr<WsStream>.
+        // The close handler captures a weak_ptr to the WsStream (not a
+        // shared_ptr) so it cannot keep the stream alive forever.
+        session->registerWsStream(ws);
+        ws->setTextHandler([session](std::string_view text) { session->receiveWsText(text); });
+        std::weak_ptr<ws::WsStream> weakWs = ws;
+        ws->setCloseHandler([session, weakWs] {
+            if (auto held = weakWs.lock()) session->unregisterWsStream(held.get());
+        });
+        std::string codecName;
+        try {
+            codecName = session->startWsStream(fps, cap, showCursor, codec);
+        } catch (const std::exception& e) {
+            { std::lock_guard lock(mutex); sessions.erase(key); }
+            lastSessionError = e.what();
+            lastSessionErrorAtMs = GetTickCount64();
+            return;
+        }
+        // stream-info must be first: the viewer configures its decoder from it.
+        // It is sent from WsStream::run() right after the stream opens (see
+        // setOpenHandler): a sendText() here is silently dropped because
+        // open_ is still false until run() starts.
+        ws->setOpenHandler([weakWs, key, codecName, targetDisplay, fps, cap] {
+            if (auto held = weakWs.lock()) {
+                held->sendText(std::string("{\"type\":\"stream-info\",\"sessionID\":\"") + key +
+                             "\",\"codec\":\"" + codecName +
+                             "\",\"width\":" + std::to_string(targetDisplay.bounds.right - targetDisplay.bounds.left) +
+                             ",\"height\":" + std::to_string(targetDisplay.bounds.bottom - targetDisplay.bounds.top) +
+                             ",\"fps\":" + std::to_string(fps) +
+                             ",\"maxBitrate\":" + std::to_string(cap) + "}");
+            }
+        });
+        ws->run(); // blocks until the peer closes, errors, or close() is called
+        {
+            std::lock_guard lock(mutex);
+            sessions.erase(key); // destroys the Session: stops VideoPipeline, loopback, tailrtc; Input::release()
+        }
+        // Returning here returns from serve(): the accept loop closes the socket.
+    });
     auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
         std::string ip;
@@ -683,6 +857,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
             return replyEmpty(res);
         }
         if (r.method == "POST") {
+            // One viewer per session: a WebSocket-backed session cannot be
+            // hijacked by a WebRTC offer (and vice versa).
+            if (session->hasWsStream()) return replyError(res, "Session is using the WebSocket transport", 409);
             auto bodyDoc = parseBody(r.body);
             if (!bodyDoc["sdp"].isString()) throw std::invalid_argument("Missing sdp");
             auto outDoc = MutJsonDoc::object();

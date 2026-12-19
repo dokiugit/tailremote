@@ -9,8 +9,10 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace tv {
+namespace ws { class WsStream; } // forward declaration; WsStream.h is included in Session.cpp
 struct Rtc {
     Rtc();
     ~Rtc();
@@ -50,6 +52,18 @@ public:
     void displayChanged();
     void sendMessage(const std::string& text);
 
+    // --- WebSocket/TCP fallback transport ---
+    // Starts video for a WebSocket-backed session: the analogue of the
+    // post-offer half of answer(), without SDP/ICE. Returns the negotiated
+    // codec name ("H264" or "H265") for the stream-info message.
+    std::string startWsStream(int fps, int maxBitrate, bool showCursor, const std::string& codec);
+    void registerWsStream(std::shared_ptr<ws::WsStream> ws);
+    void unregisterWsStream(const ws::WsStream* ws);
+    bool hasWsStream() const;
+    // Viewer -> host text over the WebSocket: "request-keyframe" or the
+    // same JSON input messages the DataChannel carries.
+    void receiveWsText(std::string_view text);
+
 private:
     static void onConnectedCb(void* ud);
     static void onDisconnectedCb(void* ud);
@@ -61,11 +75,20 @@ private:
     void configureStream(int fps, int maxBitrate);
     void startVideoLocked(VideoCodec codec);
     void syncAudioLocked(bool wantAudio);
+    void deliverVideoToFallback(const EncodedPacket& p, uint32_t rtpTs90k);
+    // Shared input-message handling for the DataChannel and the WebSocket:
+    // "request-keyframe" (rate-limited) or Input::receive() for anything else.
+    void handleInputMessage(std::string_view msg);
 
     Rtc& rtc_;
     Display display_;
     Input input_;
     tailrtc_t* transport_ = nullptr;
+    // WebSocket fallback: weak (the upgrade handler in HostRoutes owns the
+    // shared_ptr). Guarded by wsMutex_; never dereferenced without lock().
+    std::weak_ptr<ws::WsStream> wsStream_;
+    mutable std::mutex wsMutex_;
+    std::atomic_bool wsConnected_{false};
     tailrtc_video_codec_t negotiatedCodec_ = TAILRTC_CODEC_H264;
     std::unique_ptr<VideoPipeline> video_;
     Loopback loopback_;

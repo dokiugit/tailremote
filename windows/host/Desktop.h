@@ -31,6 +31,14 @@ struct Display {
 std::vector<Display> displays();
 void check(HRESULT result, const char* operation);
 
+// Diagnostics: the current thread's Desktop-construction step (which
+// sub-step the constructor last reached). Only meaningful while a Desktop
+// is being constructed on this thread; "done" after a successful
+// construction, "entry" before the first sub-step. The VideoPipeline
+// worker constructs each Desktop on its own thread, so this is exactly how
+// far the failing constructor got. (2026-12-08)
+const char* desktopCtorStep();
+
 enum class CaptureResult { Timeout, Frame, Recreate };
 
 class Desktop {

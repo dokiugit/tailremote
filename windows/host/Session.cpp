@@ -1,4 +1,5 @@
 #include "Session.h"
+#include "WsStream.h"
 #include "HttpServer.h"
 #include <timeapi.h>
 #include <algorithm>
@@ -117,20 +118,25 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0) return;
     std::string_view msg(reinterpret_cast<const char*>(data), len);
+    self->handleInputMessage(msg);
+}
+
+void Session::handleInputMessage(std::string_view msg) {
+    if (msg.empty()) return;
     if (msg == "request-keyframe") {
         const uint64_t now = GetTickCount64();
-        uint64_t prev = self->lastKeyframeReqMs_.load(std::memory_order_relaxed);
+        uint64_t prev = lastKeyframeReqMs_.load(std::memory_order_relaxed);
         while (prev == 0 || (now >= prev && (now - prev) >= 300ULL)) {
             const uint64_t next = now == 0 ? 1ULL : now;
-            if (self->lastKeyframeReqMs_.compare_exchange_weak(
+            if (lastKeyframeReqMs_.compare_exchange_weak(
                     prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                self->stats->forceKeyFrame.store(true, std::memory_order_release);
+                stats->forceKeyFrame.store(true, std::memory_order_release);
                 break;
             }
         }
         return;
     }
-    self->input_.receive(msg);
+    input_.receive(msg);
 }
 
 void Session::startVideoLocked(VideoCodec codec) {
@@ -151,6 +157,7 @@ void Session::startVideoLocked(VideoCodec codec) {
             vf.rtp_timestamp_90khz = rtpTs90k;
             vf.is_keyframe = p.key ? 1 : 0;
             tailrtc_send_video_frame_ex(transport_, &vf);
+            deliverVideoToFallback(p, rtpTs90k);
         },
         [this](RECT b) { input_.setBounds(b); },
         [this] { closed_.store(true, std::memory_order_release); },
@@ -347,14 +354,82 @@ void Session::displayChanged() {
 }
 
 void Session::sendMessage(const std::string& text) {
-    if (!transport_ || !dcOpen_.load(std::memory_order_acquire)) return;
-    tailrtc_send_datachannel(transport_, text.data(), text.size());
+    if (transport_ && dcOpen_.load(std::memory_order_acquire)) {
+        tailrtc_send_datachannel(transport_, text.data(), text.size());
+    }
+    // WebSocket viewers get the same control JSON (cursor-shape,
+    // cursor-embedded, display-configuration-changed) as text frames.
+    std::shared_ptr<ws::WsStream> ws;
+    {
+        std::lock_guard lock(wsMutex_);
+        ws = wsStream_.lock();
+    }
+    if (ws) ws->sendText(text);
 }
 
 bool Session::expired() const {
     return closed_.load(std::memory_order_acquire) ||
            (!connected_.load(std::memory_order_acquire) &&
+            !wsConnected_.load(std::memory_order_acquire) &&
             std::chrono::steady_clock::now() - created_ > std::chrono::seconds(40));
+}
+
+void Session::deliverVideoToFallback(const EncodedPacket& p, uint32_t rtpTs90k) {
+    if (!p.data || p.size == 0) return;
+    // Fast path: no WebSocket attached (the common WebRTC case) — avoid
+    // taking wsMutex_ on every frame.
+    if (!wsConnected_.load(std::memory_order_acquire)) return;
+    std::shared_ptr<ws::WsStream> ws;
+    {
+        std::lock_guard lock(wsMutex_);
+        ws = wsStream_.lock();
+    }
+    if (!ws) return;
+    // Never blocks the encoder thread: WsStream enqueues into a bounded
+    // queue and drops oldest frames when the client is slow.
+    ws->sendVideoFrame(p.data, p.size, rtpTs90k, p.key,
+                       negotiatedCodec_ == TAILRTC_CODEC_H265 ? ws::kTrvCodecH265 : ws::kTrvCodecH264);
+}
+
+std::string Session::startWsStream(int fps, int maxBitrate, bool showCursor, const std::string& codec) {
+    std::lock_guard lock(negotiation_);
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("Session is closed");
+    if (offered_.load(std::memory_order_acquire)) throw std::runtime_error("Session already has a WebRTC peer");
+    // Codec selection mirrors answer(): H265 only when explicitly requested
+    // and supported. WS defaults to H264 (no auto-select to H265).
+    const std::string requested = toUpperAscii(codec);
+    const bool wantH265 = (requested == "H265" || requested == "HEVC");
+    if (wantH265 && !rtc_.hevc)
+        throw std::invalid_argument("Unsupported host codec: " + codec);
+    negotiatedCodec_ = wantH265 ? TAILRTC_CODEC_H265 : TAILRTC_CODEC_H264;
+    stats->showCursor.store(showCursor, std::memory_order_relaxed);
+    configureStream(fps, maxBitrate);
+    const VideoCodec encCodec = (negotiatedCodec_ == TAILRTC_CODEC_H265) ? VideoCodec::H265 : VideoCodec::H264;
+    startVideoLocked(encCodec);
+    stats->forceKeyFrame.store(true, std::memory_order_release); // first frame must be decodable standalone
+    wsConnected_.store(true, std::memory_order_release);
+    return wantH265 ? "H265" : "H264";
+}
+
+void Session::registerWsStream(std::shared_ptr<ws::WsStream> ws) {
+    std::lock_guard lock(wsMutex_);
+    wsStream_ = std::move(ws);
+}
+
+void Session::unregisterWsStream(const ws::WsStream* ws) {
+    std::lock_guard lock(wsMutex_);
+    if (auto held = wsStream_.lock(); held && held.get() == ws) wsStream_.reset();
+    wsConnected_.store(false, std::memory_order_release);
+}
+
+bool Session::hasWsStream() const {
+    std::lock_guard lock(wsMutex_);
+    return !wsStream_.expired();
+}
+
+void Session::receiveWsText(std::string_view text) {
+    // Same handling as the DataChannel path (onDataChannelMessageCb).
+    handleInputMessage(text);
 }
 
 SessionDiag Session::diagnostics() const {

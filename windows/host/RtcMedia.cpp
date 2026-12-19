@@ -1,10 +1,38 @@
 #include "RtcMedia.h"
 #include <roapi.h>
+#include <winrt/base.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <string_view>
 #include <vector>
 
 namespace tv {
+
+// Identifies the exception currently being handled. Call only inside a
+// catch block: rethrows std::current_exception() and matches it against
+// the known candidate types in order. No RTTI is used (the project builds
+// with /GR-), so an unrecognised type is reported as unknown rather than
+// named. Added 2026-12-08: sessions after the first fail with
+// "Windows capture failed" (catch (...)), i.e. a non-std::exception is
+// thrown somewhere in the worker loop, yet every throw site examined in
+// this loop throws a std::exception-derived type -- this helper names the
+// type and HRESULT at runtime so the next reproduction identifies it.
+std::string describeCurrentException() {
+    try {
+        std::rethrow_exception(std::current_exception());
+    } catch (const winrt::hresult_error& e) {
+        char buf[384];
+        const auto hr = static_cast<std::int32_t>(e.code());
+        std::snprintf(buf, sizeof(buf), "winrt::hresult_error hr=0x%08X msg=%s",
+                      static_cast<unsigned int>(hr), winrt::to_string(e.message()).c_str());
+        return buf;
+    } catch (const std::exception& e) {
+        return std::string("std::exception: ") + e.what();
+    } catch (...) {
+        return "unknown non-std exception (not winrt::hresult_error, not std::exception)";
+    }
+}
 
 VideoPipeline::VideoPipeline(Display display,
                              std::shared_ptr<StreamStats> stats,
@@ -26,6 +54,23 @@ VideoPipeline::VideoPipeline(Display display,
         auto init = RoInitialize(RO_INIT_MULTITHREADED);
         Display currentDisplay = display;
         int consecutiveErrors = 0;
+        // Diagnostic phase: which step of the worker loop is running, so a
+        // failure can be located from /api/status (lastSessionError) instead
+        // of only from the generic "Windows capture failed". Updated before
+        // every fallible step below. (2026-12-08)
+        const char* phase = "init";
+        // Formats a worker error for stats->error and stderr:
+        // "[phase=...] [ctorStep=...] <detail>". The ctor step is only
+        // meaningful while the phase is a Desktop construction.
+        auto formatError = [&](const std::string& detail) {
+            std::string out = std::string("[phase=") + phase + "] " + detail;
+            if (std::string_view(phase).starts_with("Desktop ctor")) {
+                out += " [ctorStep=";
+                out += desktopCtorStep();
+                out += "]";
+            }
+            return out;
+        };
         bool lastCursorEmbedded = false;
         const char* lastCursorShape = "default";
         constexpr int kMaxConsecutiveErrors = 15;
@@ -85,7 +130,9 @@ VideoPipeline::VideoPipeline(Display display,
                     const int initFps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                     const int initRate = std::max(300000, targetBitrate_.load(std::memory_order_relaxed));
                     try {
+                        phase = "Desktop ctor (display switch)";
                         desktop = std::make_unique<Desktop>(*pendingSwitch);
+                        phase = "selectEncoder (display switch)";
                         encoder = selectEncoder(desktop->texture(), pendingSwitch->vendor, codec,
                                                 initFps, initRate, implementation, failed);
                         openedFps = initFps;
@@ -139,6 +186,7 @@ VideoPipeline::VideoPipeline(Display display,
                     if (onBoundsChanged) onBoundsChanged(currentDisplay.bounds);
                     switchCv_.notify_all();
                 } else {
+                    phase = "Desktop ctor";
                     desktop = std::make_unique<Desktop>(currentDisplay);
                 }
 
@@ -175,6 +223,7 @@ VideoPipeline::VideoPipeline(Display display,
                             waitMs = static_cast<unsigned>(std::clamp<long long>(remMs > 0 ? remMs : capMs, 1, 16));
                         }
                     }
+                    phase = "captureFrame";
                     auto res = desktop->captureFrame(waitMs, stats->showCursor.load(std::memory_order_relaxed));
                     const auto now = std::chrono::steady_clock::now();
                     const char* captureMode = desktop->captureMode();
@@ -213,6 +262,7 @@ VideoPipeline::VideoPipeline(Display display,
                         try {
                             auto encStart = std::chrono::steady_clock::now();
                             if (!encoder) {
+                                phase = "selectEncoder";
                                 encoder = selectEncoder(desktop->texture(), currentDisplay.vendor, codec,
                                                         fps, rate, implementation, failed);
                                 openedFps = fps;
@@ -233,6 +283,7 @@ VideoPipeline::VideoPipeline(Display display,
 
                             const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count();
                             const uint32_t rtpTs90k = static_cast<uint32_t>((static_cast<uint64_t>(elapsedUs) * 90ULL) / 1000ULL);
+                            phase = "encode";
                             encoder->encode(desktop->texture(), rtpTs90k, key, [&](const EncodedPacket& p) {
                                 if (onPacket) onPacket(p, static_cast<uint32_t>(p.pts));
                                 std::lock_guard lock(stats->mutex);
@@ -281,12 +332,16 @@ VideoPipeline::VideoPipeline(Display display,
                 }
             } catch (const std::exception& e) {
                 ++consecutiveErrors;
+                std::string detail = formatError(e.what());
+                std::fprintf(stderr, "[VideoPipeline] %s\n", detail.c_str());
                 std::lock_guard lock(stats->mutex);
-                stats->error = e.what();
+                stats->error = detail;
             } catch (...) {
                 ++consecutiveErrors;
+                std::string detail = formatError(std::string("Windows capture failed: ") + describeCurrentException());
+                std::fprintf(stderr, "[VideoPipeline] %s\n", detail.c_str());
                 std::lock_guard lock(stats->mutex);
-                stats->error = "Windows capture failed";
+                stats->error = detail;
             }
             if (stop.stop_requested()) break;
             if (switchRequested) {
