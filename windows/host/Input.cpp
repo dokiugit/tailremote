@@ -84,6 +84,37 @@ WORD virtualKey(std::string_view code) {
 }
 constexpr DWORD downFlags[] = {MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_MIDDLEDOWN,MOUSEEVENTF_RIGHTDOWN};
 constexpr DWORD upFlags[] = {MOUSEEVENTF_LEFTUP,MOUSEEVENTF_MIDDLEUP,MOUSEEVENTF_RIGHTUP};
+
+// Cross-session input lock (fork addition): many viewers may watch, but
+// only one session drives the desktop at a time. The first session to send
+// a claiming input (key down, text, pointer down, wheel) owns input until
+// it disconnects (release()) or stays idle for kInputIdleTimeout; claiming
+// and passive input from other sessions is dropped meanwhile, so two bots
+// cannot interleave keystrokes. Passive input (moves, key/button up) never
+// claims ownership, so a watching viewer moving its mouse cannot steal
+// control from the active driver.
+constexpr auto kInputIdleTimeout = std::chrono::seconds(15);
+std::mutex gInputOwnerMutex;
+const void* gInputOwner = nullptr;
+std::chrono::steady_clock::time_point gInputOwnerSeen{};
+
+bool inputAllowed(const void* self, bool claiming) {
+    std::lock_guard lock(gInputOwnerMutex);
+    const auto now = std::chrono::steady_clock::now();
+    const bool expired = gInputOwner && now - gInputOwnerSeen > kInputIdleTimeout;
+    if (gInputOwner && gInputOwner != self && !expired) return false;
+    if (claiming) {
+        gInputOwner = self;
+        gInputOwnerSeen = now;
+    } else if (gInputOwner == self) {
+        gInputOwnerSeen = now;
+    }
+    return true;
+}
+void inputOwnerRelease(const void* self) {
+    std::lock_guard lock(gInputOwnerMutex);
+    if (gInputOwner == self) gInputOwner = nullptr;
+}
 }
 void Input::receive(std::string_view message) {
     if (message.size() > 8192) return;
@@ -94,6 +125,10 @@ void Input::receive(std::string_view message) {
     syncDesktop();
     auto type = e.str("type");
     auto action = e.str("action");
+    const bool claiming = type == "text" || type == "wheel" ||
+        (type == "key" && action == "down") ||
+        (type == "pointer" && action == "down");
+    if (!inputAllowed(this, claiming)) return;
     if (type == "key") {
         WORD vk = virtualKey(e.str("code"));
         if (!vk || vk >= 256) return;
@@ -150,6 +185,7 @@ void Input::receive(std::string_view message) {
     }
 }
 void Input::release() {
+    inputOwnerRelease(this);
     std::lock_guard lock(mutex_);
     for (unsigned w = 0; w < 4; ++w) {
         uint64_t bits = keys_[w];

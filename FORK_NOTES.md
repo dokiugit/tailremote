@@ -22,6 +22,12 @@ accessed over Tailscale, mainly around reaching a non-console (RDP) session:
   `Session.cpp`, `Desktop.cpp`, `RtcMedia.cpp`, `HostRoutes.cpp`,
   `HttpServer.cpp`) and viewer tweaks (`web/app.js`, `web/index.html`,
   `web/style.css`).
+- Cross-session input lock (`windows/host/Input.cpp`): many viewers may
+  watch, but only one session drives the desktop at a time. The first
+  session to send a claiming input (key down, text, pointer down, wheel)
+  owns input until it disconnects or idles 15 s; other sessions' input is
+  dropped meanwhile. Passive input (moves, key/button up) never claims
+  ownership.
 - A GitHub Actions workflow to build the Windows host with the WebSocket
   stream enabled (kept locally for now; not yet pushed to this fork).
 
