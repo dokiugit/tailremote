@@ -5,9 +5,11 @@
 #include <d3d11_1.h>
 #include <sddl.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -28,6 +30,13 @@ struct Reply {
     GUID resources{};
 };
 static_assert(sizeof(StartRequest) == 88 && sizeof(Reply) == 20);
+
+// Serializes serveCapture: two concurrent GraphicsCapture sessions on the
+// same WARP adapter/monitor must not overlap (fast client reconnect while
+// the previous session is still tearing down). serveCapture takes this with
+// a 500 ms try-lock; on failure it replies Unsupported and the client
+// retries through Desktop::openBridge.
+std::timed_mutex g_captureMutex;
 
 struct Security {
     PSECURITY_DESCRIPTOR descriptor{};
@@ -199,6 +208,7 @@ void serveCaptureImpl(HANDLE pipe, const StartRequest& request, Security& securi
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
     ComPtr<ID3D11Texture2D> texture;
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture before CreateTexture2D");
     winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, &texture));
     ComPtr<IDXGIResource1> resource;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -209,6 +219,7 @@ void serveCaptureImpl(HANDLE pipe, const StartRequest& request, Security& securi
     winrt::check_hresult(CoCreateGuid(&reply.resources));
     auto name = resourceName(reply.resources);
     winrt::handle shared;
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture before CreateSharedHandle");
     winrt::check_hresult(resource->CreateSharedHandle(&security.attributes,
         DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, name.c_str(), shared.put()));
     winrt::handle event(CreateEventW(&security.attributes, FALSE, FALSE, (name + L".Frame").c_str()));
@@ -217,7 +228,10 @@ void serveCaptureImpl(HANDLE pipe, const StartRequest& request, Security& securi
         OutputDebugStringW(L"TailRemote WGC bridge: serveCapture Frame event already exists, exiting\n");
         return;
     }
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture before GraphicsCapture ctor");
     GraphicsCapture capture(target.monitor, device.Get(), nullptr, request.cursor != 0, true);
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture GraphicsCapture ctor done");
+    OutputDebugStringW(L"TailRemote WGC bridge: serveCapture before send(Ready)");
     if (!send(pipe, reply)) {
         OutputDebugStringW(L"TailRemote WGC bridge: serveCapture send(Ready) failed, exiting\n");
         return;
@@ -285,6 +299,12 @@ void serveCaptureImpl(HANDLE pipe, const StartRequest& request, Security& securi
 // Logging wrapper: catch (and rethrow) so every exception leaving serveCapture
 // is recorded with its HRESULT/message before servePipe handles it. No logic change.
 void serveCapture(HANDLE pipe, const StartRequest& request, Security& security, const std::atomic_bool& quitting) {
+    std::unique_lock<std::timed_mutex> captureLock(g_captureMutex, std::chrono::milliseconds(500));
+    if (!captureLock.owns_lock()) {
+        OutputDebugStringW(L"TailRemote WGC bridge: serveCapture skipped, previous capture still active\n");
+        send(pipe, Reply{Status::Unsupported});
+        return;
+    }
     try {
         serveCaptureImpl(pipe, request, security, quitting);
     } catch (const winrt::hresult_error& e) {
@@ -353,6 +373,25 @@ void servePipe(HANDLE pipe, Security& security, const std::atomic_bool& quitting
 }
 
 void runWgcTrayBridgeServer(const std::atomic_bool& quitting) {
+    // Hold the process MTA for the whole lifetime of the bridge server.
+    // Previously each worker jthread owned the only MTA reference: when the
+    // Test 1 worker exited, its winrt::uninit_apartment() dropped the MTA
+    // refcount 1 -> 0 and tore down COM/WinRT, while the activation
+    // factory cache (not cleared by uninit_apartment) kept stale pointers
+    // from Test 1. The next session's first WinRT call (GraphicsCapture
+    // ctor) then hit the broken MTA/factory state: hang, then a fatal
+    // crash when a parallel retry entered. The guard is constructed BEFORE
+    // the try block and destroyed AFTER it, so all worker jthreads
+    // (declared inside the try) are joined before clear_factory_cache()
+    // / uninit_apartment() run. Workers keep their own init/uninit calls;
+    // those now only move the refcount 2 -> 1, never 1 -> 0.
+    winrt::init_apartment();
+    struct ServerApartmentGuard {
+        ~ServerApartmentGuard() {
+            winrt::clear_factory_cache();
+            winrt::uninit_apartment();
+        }
+    } serverApartment;
     try {
         Security security;
         auto name = pipeName();
